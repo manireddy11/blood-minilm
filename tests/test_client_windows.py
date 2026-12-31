@@ -21,7 +21,7 @@ from blood_minilm import client as client_mod  # noqa: E402
 def test_resolve_binary_windows_prefers_exe_for_extensionless_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client_mod.os, "name", "nt")
+    monkeypatch.setattr(client_mod, "_is_windows", lambda: True)
     raw_bin = tmp_path / "minilm_cli"
     exe_bin = tmp_path / "minilm_cli.exe"
     raw_bin.write_bytes(b"")
@@ -33,7 +33,7 @@ def test_resolve_binary_windows_prefers_exe_for_extensionless_path(
 def test_resolve_binary_windows_from_cwd_and_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client_mod.os, "name", "nt")
+    monkeypatch.setattr(client_mod, "_is_windows", lambda: True)
     monkeypatch.delenv("BLOOD_MINILM_BIN", raising=False)
     monkeypatch.setattr(client_mod.shutil, "which", lambda _name: None)
 
@@ -62,7 +62,7 @@ def test_resolve_binary_windows_from_cwd_and_env(
 def test_resolve_binary_windows_missing_mentions_exe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(client_mod.os, "name", "nt")
+    monkeypatch.setattr(client_mod, "_is_windows", lambda: True)
     monkeypatch.delenv("BLOOD_MINILM_BIN", raising=False)
     monkeypatch.setattr(client_mod.shutil, "which", lambda _name: None)
     fake_pkg_dir = tmp_path / "pkg" / "blood_minilm"
@@ -119,7 +119,7 @@ def test_client_uses_utf8_subprocess_pipes_and_handles_early_cleanup(
         def kill(self) -> None:
             self._rc = -9
 
-    monkeypatch.setattr(client_mod.os, "name", "nt")
+    monkeypatch.setattr(client_mod, "_is_windows", lambda: True)
     monkeypatch.setattr(client_mod.subprocess, "Popen", FakeProc)
 
     with BloodSentenceTransformer(weights_dir, binary_path=tmp_path / "minilm_cli") as model:

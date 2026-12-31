@@ -15,9 +15,13 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _binary_candidates(path: Path) -> List[Path]:
     """Return candidate executable paths, preferring `.exe` on Windows."""
-    if os.name == "nt":
+    if _is_windows():
         if path.suffix.lower() == ".exe":
             return [path]
         return [path.with_name(path.name + ".exe"), path]
@@ -27,7 +31,7 @@ def _binary_candidates(path: Path) -> List[Path]:
 def _is_executable_file(path: Path) -> bool:
     if not path.is_file():
         return False
-    if os.name == "nt":
+    if _is_windows():
         return path.suffix.lower() in {".exe", ".bat", ".cmd", ".com"} or os.access(path, os.X_OK)
     return os.access(path, os.X_OK)
 
@@ -53,13 +57,13 @@ def resolve_binary(binary_path: Optional[Union[str, Path]] = None) -> Path:
             if _is_executable_file(cand):
                 return cand
 
-    which_names = ("minilm_cli.exe", "minilm_cli") if os.name == "nt" else ("minilm_cli",)
+    which_names = ("minilm_cli.exe", "minilm_cli") if _is_windows() else ("minilm_cli",)
     for name in which_names:
         on_path = shutil.which(name)
         if on_path:
             return Path(on_path)
 
-    build_hint = "blood build -o minilm_cli.exe" if os.name == "nt" else "blood build -o ./minilm_cli"
+    build_hint = "blood build -o minilm_cli.exe" if _is_windows() else "blood build -o ./minilm_cli"
     raise FileNotFoundError(
         "Could not find executable `minilm_cli` (or `minilm_cli.exe` on Windows). "
         f"Build it with `{build_hint}`, pass `binary_path=...`, or set BLOOD_MINILM_BIN."
