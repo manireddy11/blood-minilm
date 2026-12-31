@@ -1,0 +1,305 @@
+namespace minilm_blood
+
+pub const PAD_TOKEN_ID: u32 = 0
+pub const UNK_TOKEN_ID: u32 = 100
+pub const CLS_TOKEN_ID: u32 = 101
+pub const SEP_TOKEN_ID: u32 = 102
+pub const DEFAULT_MAX_SEQ_LEN: u64 = 512
+const MAX_INPUT_CHARS_PER_WORD: u64 = 200
+const UNICODE_TABLE_LEN: u64 = 65536
+const UFLAG_SPLIT_WS: u32 = 1
+const UFLAG_PUNCT_OR_CJK: u32 = 2
+const UFLAG_SKIP: u32 = 4
+
+pub struct Tokenizer {
+    pub vocab: Map<str, u32>
+    pub unicode_table: Vec<u32>
+}
+
+pub fn Tokenizer.load(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    Tokenizer.from_vocab_text(text)
+}
+
+pub fn Tokenizer.load_with_unicode(
+    vocab_path: str,
+    unicode_table_path: str,
+) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let tok = Tokenizer.load(vocab_path)?
+    if std.sys.Fs.exists(unicode_table_path)? {
+        let raw = std.sys.Fs.read(unicode_table_path)?
+        if raw.len() == UNICODE_TABLE_LEN * 4 {
+            let table: Vec<u32> = Vec.with_capacity(UNICODE_TABLE_LEN)
+            let bytes = raw.view_of()
+            for i in 0..UNICODE_TABLE_LEN {
+                table.push(std.bytes.load_u32_le(bytes, i * 4))
+            }
+            tok.unicode_table = move table
+        }
+    }
+    tok
+}
+
+pub fn Tokenizer.from_vocab_text(text: str) -> Tokenizer {
+    let vocab: Map<str, u32> = Map.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let tok = lines[i].trim_end()
+        if !tok.is_empty() {
+            vocab.insert(tok, i.to_u32())
+        }
+    }
+    let unicode_table: Vec<u32> = []
+    Tokenizer { vocab, unicode_table }
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_ascii_control(b: u8) -> bool {
+    if b == '\t' || b == '\n' || b == '\r' {
+        return false
+    }
+    b < 32 || b == 127
+}
+
+priv fn is_ascii_punctuation(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+priv fn is_combining_mark(cp: u32) -> bool {
+    (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF)
+}
+
+priv fn is_unicode_punctuation(cp: u32) -> bool {
+    (cp >= 0x2010 && cp <= 0x2027)
+        || (cp >= 0x2030 && cp <= 0x205E)
+        || cp == 0x00A1
+        || cp == 0x00A7
+        || cp == 0x00AB
+        || cp == 0x00B6
+        || cp == 0x00B7
+        || cp == 0x00BB
+        || cp == 0x00BF
+        || (cp >= 0x3001 && cp <= 0x3003)
+        || (cp >= 0x3008 && cp <= 0x3011)
+        || (cp >= 0x3014 && cp <= 0x301F)
+        || (cp >= 0xFF01 && cp <= 0xFF0F)
+        || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40)
+        || (cp >= 0xFF5B && cp <= 0xFF65)
+}
+
+priv fn fold_latin_accent(cp: u32) -> u32 {
+    if (cp >= 0x00C0 && cp <= 0x00C5) || (cp >= 0x00E0 && cp <= 0x00E5) { return 0x61 }
+    if cp == 0x00C7 || cp == 0x00E7 { return 0x63 }
+    if (cp >= 0x00C8 && cp <= 0x00CB) || (cp >= 0x00E8 && cp <= 0x00EB) { return 0x65 }
+    if (cp >= 0x00CC && cp <= 0x00CF) || (cp >= 0x00EC && cp <= 0x00EF) { return 0x69 }
+    if cp == 0x00D1 || cp == 0x00F1 { return 0x6E }
+    if (cp >= 0x00D2 && cp <= 0x00D6) || (cp >= 0x00F2 && cp <= 0x00F6) { return 0x6F }
+    if (cp >= 0x00D9 && cp <= 0x00DC) || (cp >= 0x00F9 && cp <= 0x00FC) { return 0x75 }
+    if cp == 0x00DD || cp == 0x00FD || cp == 0x00FF { return 0x79 }
+    if cp == 0x00C6 { return 0x00E6 }
+    if cp == 0x00D8 { return 0x00F8 }
+    if cp >= 0x0100 && cp <= 0x0105 { return 0x61 }
+    if cp >= 0x0106 && cp <= 0x010D { return 0x63 }
+    if cp >= 0x010E && cp <= 0x0111 { return 0x64 }
+    if cp >= 0x0112 && cp <= 0x011B { return 0x65 }
+    if cp >= 0x011C && cp <= 0x0123 { return 0x67 }
+    if cp >= 0x0124 && cp <= 0x0127 { return 0x68 }
+    if cp >= 0x0128 && cp <= 0x0131 { return 0x69 }
+    if cp >= 0x0134 && cp <= 0x0135 { return 0x6A }
+    if cp >= 0x0136 && cp <= 0x0137 { return 0x6B }
+    if cp >= 0x0139 && cp <= 0x0142 { return 0x6C }
+    if cp >= 0x0143 && cp <= 0x0148 { return 0x6E }
+    if cp >= 0x014C && cp <= 0x0151 { return 0x6F }
+    if cp >= 0x0154 && cp <= 0x0159 { return 0x72 }
+    if cp >= 0x015A && cp <= 0x0161 { return 0x73 }
+    if cp >= 0x0162 && cp <= 0x0167 { return 0x74 }
+    if cp >= 0x0168 && cp <= 0x0173 { return 0x75 }
+    if cp >= 0x0174 && cp <= 0x0175 { return 0x77 }
+    if cp >= 0x0176 && cp <= 0x0178 { return 0x79 }
+    if cp >= 0x0179 && cp <= 0x017E { return 0x7A }
+    cp
+}
+
+priv fn is_cjk_char(cp: u32) -> bool {
+    (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x20000 && cp <= 0x2A6DF)
+        || (cp >= 0x2A700 && cp <= 0x2B73F)
+        || (cp >= 0x2B740 && cp <= 0x2B81F)
+        || (cp >= 0x2B820 && cp <= 0x2CEAF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0x2F800 && cp <= 0x2FA1F)
+}
+
+priv fn basic_tokenize(text: str, unicode_table: [u32]) -> Vec<str> {
+    let has_table = unicode_table.len() == UNICODE_TABLE_LEN
+    let tokens: Vec<str> = []
+    let cur = std.text.with_capacity(32)
+    let n = text.len()
+
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = text.byte(i)
+        if b < 128 {
+            if is_ascii_whitespace(b) {
+                if !cur.is_empty() {
+                    tokens.push(cur.clone())
+                    std.text.clear(mut cur)
+                }
+            } else if is_ascii_control(b) {
+                // BERT drops control characters in-place
+            } else if is_ascii_punctuation(b) {
+                if !cur.is_empty() {
+                    tokens.push(cur.clone())
+                    std.text.clear(mut cur)
+                }
+                let p = std.text.with_capacity(1)
+                std.text.push_byte(mut p, b)
+                tokens.push(move p)
+            } else {
+                let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                std.text.push_byte(mut cur, lb)
+            }
+            continue(i + 1)
+        }
+
+        let dec = std.text.decode_char(text, i)
+        let cp: u32 = dec.c
+        let step = dec.len
+
+        if has_table && cp < 65536 {
+            let entry = unicode_table[cp.to_u64()]
+            let flag = entry >> 24
+            let mapped = entry & 0xFFFF
+            if flag == UFLAG_SPLIT_WS {
+                if !cur.is_empty() {
+                    tokens.push(cur.clone())
+                    std.text.clear(mut cur)
+                }
+            } else if flag == UFLAG_SKIP {
+                // Control char, 0xFFFD, or combining mark (Mn): drop in-place
+            } else if flag == UFLAG_PUNCT_OR_CJK {
+                if !cur.is_empty() {
+                    tokens.push(cur.clone())
+                    std.text.clear(mut cur)
+                }
+                tokens.push(std.text.from_scalar(mapped))
+            } else {
+                std.text.push_scalar(mut cur, mapped)
+            }
+            continue(i + step)
+        }
+
+        if cp == 0xFFFD || is_unicode_whitespace(cp) {
+            if !cur.is_empty() {
+                tokens.push(cur.clone())
+                std.text.clear(mut cur)
+            }
+        } else if is_combining_mark(cp) {
+            // Strip combining diacritical marks
+        } else if is_unicode_punctuation(cp) || is_cjk_char(cp) {
+            if !cur.is_empty() {
+                tokens.push(cur.clone())
+                std.text.clear(mut cur)
+            }
+            tokens.push(std.text.from_scalar(cp))
+        } else {
+            std.text.push_scalar(mut cur, fold_latin_accent(cp))
+        }
+        continue(i + step)
+    }
+
+    if !cur.is_empty() {
+        tokens.push(move cur)
+    }
+    tokens
+}
+
+priv fn wordpiece_tokenize_word(vocab: Map<str, u32>, word: str, mut out: Vec<u32>) {
+    let byte_len = word.len()
+    if byte_len == 0 {
+        return
+    }
+    if byte_len > MAX_INPUT_CHARS_PER_WORD {
+        out.push(UNK_TOKEN_ID)
+        return
+    }
+
+    let sub_ids: Vec<u32> = []
+    let cand = std.text.with_capacity(byte_len + 2)
+
+    let failed = loop (start: u64 = 0) {
+        if start >= byte_len {
+            break false
+        }
+        let matched = loop (end: u64 = byte_len) {
+            if end <= start {
+                break (false, 0u32, start)
+            }
+            if word.is_char_boundary(end) {
+                std.text.clear(mut cand)
+                if start > 0 {
+                    cand.push("##")
+                }
+                let piece: view str = word[start..end]
+                cand.push(piece)
+                if vocab.get_view(cand) is .Some(id) {
+                    break (true, id, end)
+                }
+            }
+            continue(end - 1)
+        }
+        if !matched.0 {
+            break true
+        }
+        sub_ids.push(matched.1)
+        continue(matched.2)
+    }
+
+    if failed {
+        out.push(UNK_TOKEN_ID)
+    } else {
+        for i in 0..sub_ids.len() {
+            out.push(sub_ids[i])
+        }
+    }
+}
+
+pub fn Tokenizer.encode_with_max_len(tok: Tokenizer, text: str, max_len: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if max_len == 0 {
+        return ids
+    }
+    ids.push(CLS_TOKEN_ID)
+    if max_len == 1 {
+        return ids
+    }
+
+    let words = basic_tokenize(text, tok.unicode_table.view_of())
+    let raw_ids: Vec<u32> = []
+    for i in 0..words.len() {
+        wordpiece_tokenize_word(tok.vocab, words[i], mut raw_ids)
+    }
+
+    let max_body = max_len - 2
+    let take = if raw_ids.len() < max_body { raw_ids.len() } else { max_body }
+    for i in 0..take {
+        ids.push(raw_ids[i])
+    }
+    ids.push(SEP_TOKEN_ID)
+    ids
+}
+
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u32> {
+    tok.encode_with_max_len(text, DEFAULT_MAX_SEQ_LEN)
+}

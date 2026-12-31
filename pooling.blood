@@ -1,0 +1,204 @@
+namespace minilm_blood
+
+@derive(Copy, Eq, std.Json)
+pub struct SearchHit {
+    pub index: u64
+    pub score: f32
+}
+
+pub fn l2_normalize_in_place(mut vec: Vec<f32>) {
+    let norm_sq: f64 = 0.0
+    for d in 0..vec.len() {
+        let v = vec[d].to_f64()
+        norm_sq += v * v
+    }
+    let norm = std.f64.sqrt(norm_sq)
+    let denom = if norm > 0.000000000001 { norm } else { 0.000000000001 }
+    for d in 0..vec.len() {
+        vec[d] = (vec[d].to_f64() / denom).to_f32()
+    }
+}
+
+pub fn cosine_similarity(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let dot_v = zero
+    let na_v = zero
+    let nb_v = zero
+    let vec_end = (n / 8) * 8
+
+    loop (i: u64 = 0) {
+        if i >= vec_end {
+            break
+        }
+        let av = std.simd.f32x8.load_slice(a, i)
+        let bv = std.simd.f32x8.load_slice(b, i)
+        dot_v = std.simd.f32x8.fma(av, bv, dot_v)
+        na_v = std.simd.f32x8.fma(av, av, na_v)
+        nb_v = std.simd.f32x8.fma(bv, bv, nb_v)
+        continue(i + 8)
+    }
+
+    let dot = std.simd.f32x8.reduce_add(dot_v).to_f64()
+    let na = std.simd.f32x8.reduce_add(na_v).to_f64()
+    let nb = std.simd.f32x8.reduce_add(nb_v).to_f64()
+
+    for i in vec_end..n {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    }
+
+    let denom = std.f64.sqrt(na) * std.f64.sqrt(nb)
+    if denom <= 0.000000000001 {
+        return 0.0f32
+    }
+    (dot / denom).to_f32()
+}
+
+pub fn semantic_search(
+    query_emb: [f32],
+    corpus_embs: [Vec<f32>],
+    top_k: u64,
+) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = Vec.with_capacity(corpus_embs.len())
+    for i in 0..corpus_embs.len() {
+        let score = cosine_similarity(query_emb, corpus_embs[i].view_of())
+        hits.push(SearchHit { index: i, score })
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.index < b.index {
+            Ordering.Less
+        } else if a.index > b.index {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let keep = if top_k < hits.len() { top_k } else { hits.len() }
+    hits.truncate(keep)
+    hits
+}
+
+pub fn pool_hidden_states(
+    hidden: [f32],
+    attention_mask: [u32],
+    seq_len: u64,
+    hidden_size: u64,
+    mode: PoolingMode,
+    normalize: bool,
+) -> Vec<f32> {
+    let pooled: Vec<f32> = Vec.filled(hidden_size, 0.0f32)
+    match mode {
+        .Cls => {
+            if seq_len > 0 {
+                for d in 0..hidden_size {
+                    pooled[d] = hidden[d]
+                }
+            }
+        }
+        .Max => {
+            for d in 0..hidden_size {
+                pooled[d] = std.f32.NEG_INFINITY
+            }
+            for t in 0..seq_len {
+                if attention_mask[t] != 0 {
+                    let base = t * hidden_size
+                    for d in 0..hidden_size {
+                        let v = hidden[base + d]
+                        if v > pooled[d] {
+                            pooled[d] = v
+                        }
+                    }
+                }
+            }
+        }
+        .Mean => {
+            let mask_sum: f64 = 0.0
+            for t in 0..seq_len {
+                if attention_mask[t] != 0 {
+                    mask_sum += 1.0
+                    let base = t * hidden_size
+                    for d in 0..hidden_size {
+                        pooled[d] = pooled[d] + hidden[base + d]
+                    }
+                }
+            }
+            let denom = if mask_sum > 0.000000001 { mask_sum } else { 0.000000001 }
+            for d in 0..hidden_size {
+                pooled[d] = (pooled[d].to_f64() / denom).to_f32()
+            }
+        }
+    }
+
+    if normalize {
+        l2_normalize_in_place(mut pooled)
+    }
+    pooled
+}
+
+pub fn mean_pool_all_and_normalize(
+    hidden: [f32],
+    seq_len: u64,
+    hidden_size: u64,
+) -> Vec<f32> {
+    let mask: Vec<u32> = Vec.filled(seq_len, 1u32)
+    pool_hidden_states(hidden, mask.view_of(), seq_len, hidden_size, .Mean, true)
+}
+
+pub fn MiniLmModel.encode_tokens_to_embedding(
+    model: MiniLmModel,
+    token_ids: [u32],
+) -> Vec<f32> fails { ModelError } {
+    let seq_len = token_ids.len()
+    let hidden = model.forward_hidden(token_ids)?
+    if model.config.pooling is .Mean && model.config.normalize {
+        return mean_pool_all_and_normalize(hidden.view_of(), seq_len, model.config.hidden_size)
+    }
+    let mask: Vec<u32> = Vec.filled(seq_len, 1u32)
+    pool_hidden_states(
+        hidden.view_of(),
+        mask.view_of(),
+        seq_len,
+        model.config.hidden_size,
+        model.config.pooling,
+        model.config.normalize,
+    )
+}
+
+pub fn MiniLmModel.encode_sentence(
+    model: MiniLmModel,
+    tok: Tokenizer,
+    text: str,
+) -> Vec<f32> fails { ModelError } {
+    let ids = if model.config.max_position_embeddings == DEFAULT_MAX_SEQ_LEN {
+        tok.encode(text)
+    } else {
+        tok.encode_with_max_len(text, model.config.max_position_embeddings)
+    }
+    model.encode_tokens_to_embedding(ids.view_of())?
+}
+
+pub fn MiniLmModel.encode_batch(
+    model: MiniLmModel,
+    tok: Tokenizer,
+    texts: [str],
+) -> Vec<Vec<f32>> needs { std.tasks.Tasks } fails { ModelError } {
+    let results = std.tasks.par_map(texts) { text =>
+        try model.encode_sentence(tok, text)
+    }
+    let out: Vec<Vec<f32>> = Vec.with_capacity(results.len())
+    for r in move results {
+        match move r {
+            .Ok(emb) => out.push(move emb)
+            .Err(e) => fail e
+        }
+    }
+    out
+}

@@ -1,0 +1,595 @@
+namespace minilm_blood
+
+@derive(std.Json)
+priv struct GoldenCase {
+    text: str
+    token_ids: Vec<u32>
+    seq_len: u64
+    embeddings_output: Vec<f32>
+    layer0_output: Vec<f32>
+    sentence_embedding: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct GoldenFixtures {
+    model_id: str
+    cases: Vec<GoldenCase>
+}
+
+@derive(std.Json)
+priv struct BatchResult {
+    token_ids: Vec<u32>
+    embedding: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct BenchItem {
+    tokens: u64
+    times_ns: Vec<u64>
+    checksum: f32
+}
+
+@derive(std.Json)
+priv struct BenchReport {
+    load_ns: u64
+    items: Vec<BenchItem>
+}
+
+@derive(Copy, std.Json)
+priv struct ParallelBenchReport {
+    load_ns: u64
+    workers: u64
+    count: u64
+    elapsed_ns: u64
+    checksum: f32
+}
+
+@derive(std.Json)
+priv struct SearchRequest {
+    query: str
+    corpus: Vec<str>
+    top_k: u64 = 5
+}
+
+@derive(std.Json)
+priv struct WorkerRequest {
+    op: str
+    text: str = ""
+    texts: Vec<str> = []
+    query: str = ""
+    corpus: Vec<str> = []
+    top_k: u64 = 5
+    token_id: u32 = 0
+    vector: Vec<f32> = []
+}
+
+@derive(Copy, std.Json)
+priv struct OkResp {
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct EncodeResp {
+    ok: bool
+    embedding: Vec<f32>
+}
+
+@derive(std.Json)
+priv struct EncodeBatchResp {
+    ok: bool
+    embeddings: Vec<Vec<f32>>
+}
+
+@derive(std.Json)
+priv struct SearchResp {
+    ok: bool
+    hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+priv struct ErrorResp {
+    ok: bool
+    error: str
+}
+
+priv fn handle_worker_line(
+    mut model: MiniLmModel,
+    tok: Tokenizer,
+    line: str,
+) -> str needs { std.tasks.Tasks } {
+    try {
+        let req = std.json.decode<WorkerRequest>(line)?
+        if req.op == "ping" {
+            return std.json.encode(OkResp { ok: true })
+        }
+        if req.op == "encode" {
+            let emb = model.encode_sentence(tok, req.text)?
+            return std.json.encode(EncodeResp { ok: true, embedding: move emb })
+        }
+        if req.op == "encode_batch" {
+            let embs = model.encode_batch(tok, req.texts.view_of())?
+            return std.json.encode(EncodeBatchResp { ok: true, embeddings: move embs })
+        }
+        if req.op == "search" {
+            let q_emb = model.encode_sentence(tok, req.query)?
+            let c_embs = model.encode_batch(tok, req.corpus.view_of())?
+            let hits = semantic_search(q_emb.view_of(), c_embs.view_of(), req.top_k)
+            return std.json.encode(SearchResp { ok: true, hits: move hits })
+        }
+        if req.op == "overwrite_token" {
+            model.embeddings.overwrite_token_slice(req.token_id, req.vector.view_of())?
+            return std.json.encode(OkResp { ok: true })
+        }
+        std.json.encode(ErrorResp { ok: false, error: "unknown op" })
+    } catch {
+        std.json.Bad { .. } => std.json.encode(ErrorResp { ok: false, error: "invalid json" })
+        ModelError { msg } => std.json.encode(ErrorResp { ok: false, error: msg })
+    }
+}
+
+priv fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    let n = buf.len()
+    for i in 0..n {
+        if buf.byte(i) == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn serve_stdio(
+    mut model: MiniLmModel,
+    tok: Tokenizer,
+) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if find_newline(buf) is .Some(nl) {
+            let line_end = if nl > 0 && buf.byte(nl - 1) == 13u8 { nl - 1 } else { nl }
+            let line = buf.to_str_range(0, line_end)?
+            buf.consume(nl + 1)
+            if !line.is_empty() {
+                let resp = handle_worker_line(mut model, tok, line)
+                std.sys.Stdio.write_out("$resp\n")?
+            }
+            continue
+        }
+
+        let got = std.sys.Stdio.read_in(mut buf)?
+        if got == 0 {
+            if !buf.is_empty() {
+                let n = buf.len()
+                let line_end = if buf.byte(n - 1) == 13u8 { n - 1 } else { n }
+                let line = buf.to_str_range(0, line_end)?
+                buf.clear()
+                if !line.is_empty() {
+                    let resp = handle_worker_line(mut model, tok, line)
+                    std.sys.Stdio.write_out("$resp\n")?
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn format_embedding_json(vec: [f32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(vec.len() * 12 + 4)
+    b.push_byte('[')
+    for i in 0..vec.len() {
+        if i > 0 {
+            b.push_str(", ")
+        }
+        b.push_str(std.text.fmt_f32_fixed(vec[i], 7))
+    }
+    b.push_str("]\n")
+    b.into_str_lossy()
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(
+            "usage: minilm_blood [--weights-dir DIR] [--q8] [--serve-stdio] [--swap-word-embeddings FILE] [--zero-token ID] [--batch-json FILE] [--bench-json FILE] [--bench-parallel-json FILE] [--search-json FILE] [--iters N] <text>",
+        )
+        return 1
+    }
+
+    let weights_dir = "weights"
+    let swap_word_emb_path: Option<str> = .None
+    let zero_token_id: Option<u32> = .None
+    let batch_json_path: Option<str> = .None
+    let bench_json_path: Option<str> = .None
+    let bench_par_json_path: Option<str> = .None
+    let search_json_path: Option<str> = .None
+    let bench_iters: u64 = 5
+    let use_q8 = false
+    let serve_mode = false
+    let text_parts: Vec<str> = []
+
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        if args[i] == "--weights-dir" && i + 1 < args.len() {
+            weights_dir = args[i + 1].clone()
+            continue(i + 2)
+        }
+        if args[i] == "--swap-word-embeddings" && i + 1 < args.len() {
+            swap_word_emb_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if args[i] == "--batch-json" && i + 1 < args.len() {
+            batch_json_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if args[i] == "--bench-json" && i + 1 < args.len() {
+            bench_json_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if args[i] == "--bench-parallel-json" && i + 1 < args.len() {
+            bench_par_json_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if args[i] == "--q8" {
+            use_q8 = true
+            continue(i + 1)
+        }
+        if args[i] == "--serve-stdio" {
+            serve_mode = true
+            continue(i + 1)
+        }
+        if args[i] == "--search-json" && i + 1 < args.len() {
+            search_json_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if args[i] == "--iters" && i + 1 < args.len() {
+            let parsed_iters: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed_iters is .Some(n) && n > 0 {
+                bench_iters = n
+            } else {
+                std.sys.Stdio.eprintln("error: invalid integer for --iters")
+                return 1
+            }
+            continue(i + 2)
+        }
+        if args[i] == "--zero-token" && i + 1 < args.len() {
+            let parsed: Option<u32> = try std.num.parse_u32(args[i + 1])
+            if parsed is .Some(tid) {
+                zero_token_id = .Some(tid)
+            } else {
+                std.sys.Stdio.eprintln("error: invalid token id for --zero-token")
+                return 1
+            }
+            continue(i + 2)
+        }
+        text_parts.push(args[i].clone())
+        continue(i + 1)
+    }
+
+    let vocab_path = std.path.join(weights_dir, "vocab.txt")
+    let utab_path = std.path.join(weights_dir, "unicode_table.bin")
+    let word_emb_path = std.path.join(weights_dir, "word_embeddings.bin")
+    let enc_file = if use_q8 { "encoder_weights_q8.bin" } else { "encoder_weights.bin" }
+    let enc_path = std.path.join(weights_dir, enc_file)
+
+    try {
+        let t_load_start = std.sys.Clock.now()
+        let tok = Tokenizer.load_with_unicode(vocab_path, utab_path)?
+        let model = MiniLmModel.load(word_emb_path, enc_path)?
+        let load_ns = std.sys.Clock.now() - t_load_start
+
+        if swap_word_emb_path is .Some(alt_path) {
+            let alt_table = WordEmbeddingTable.load_with_dims(
+                alt_path,
+                model.config.vocab_size,
+                model.config.hidden_size,
+            )?
+            model.embeddings.word_table.swap_weights(move alt_table.weights)?
+        }
+
+        if zero_token_id is .Some(tid) {
+            if model.config.hidden_size == 384 {
+                let prev = model.embeddings.word_table.get_token_vector(tid)?
+                let zeros: [f32; 384] = [0.0f32; 384]
+                if prev[0] != 0.0f32 || prev[1] != 0.0f32 {
+                    model.embeddings.overwrite_token(tid, zeros)?
+                } else {
+                    model.embeddings.word_table.set_token_vector(tid, zeros)?
+                }
+            } else {
+                let prev_v = model.embeddings.word_table.get_token_vec(tid)?
+                let zeros_v: Vec<f32> = Vec.filled(model.config.hidden_size, 0.0f32)
+                if prev_v[0] != 0.0f32 {
+                    model.embeddings.overwrite_token_slice(tid, zeros_v.view_of())?
+                }
+            }
+        }
+
+        if serve_mode {
+            provide { std.tasks.PoolTasks } {
+                serve_stdio(mut model, tok)?
+            }
+            return 0u8
+        }
+
+        if search_json_path is .Some(spath) {
+            let raw_json = std.sys.Fs.read_text(spath)?
+            let req = std.json.decode<SearchRequest>(raw_json)?
+            let hits = provide { std.tasks.PoolTasks } {
+                let q_emb = model.encode_sentence(tok, req.query)?
+                let corpus_embs = model.encode_batch(tok, req.corpus.view_of())?
+                semantic_search(q_emb.view_of(), corpus_embs.view_of(), req.top_k)
+            }
+            let out = std.json.encode(hits)
+            std.sys.Stdio.write_out("$out\n")?
+            return 0u8
+        }
+
+        if bench_par_json_path is .Some(bpath) {
+            let raw_json = std.sys.Fs.read_text(bpath)?
+            let texts = std.json.decode<Vec<str>>(raw_json)?
+            let report = provide { std.tasks.PoolTasks } {
+                let workers = std.tasks.Tasks.width()
+                // Warmup single sentence
+                if !texts.is_empty() {
+                    let _ = model.encode_sentence(tok, texts[0])?
+                }
+                let t0 = std.sys.Clock.now()
+                let embs = model.encode_batch(tok, texts.view_of())?
+                let elapsed_ns = std.sys.Clock.now() - t0
+                let checksum = if !embs.is_empty() && !embs[0].is_empty() { embs[0][0] } else { 0.0f32 }
+                ParallelBenchReport {
+                    load_ns,
+                    workers,
+                    count: embs.len(),
+                    elapsed_ns,
+                    checksum,
+                }
+            }
+            let out = std.json.encode(report)
+            std.sys.Stdio.write_out("$out\n")?
+            return 0u8
+        }
+
+        if bench_json_path is .Some(bpath) {
+            let raw_json = std.sys.Fs.read_text(bpath)?
+            let texts = std.json.decode<Vec<str>>(raw_json)?
+            let items: Vec<BenchItem> = Vec.with_capacity(texts.len())
+            for i in 0..texts.len() {
+                let warm_ids = tok.encode_with_max_len(texts[i], model.config.max_position_embeddings)
+                let warm_emb = model.encode_tokens_to_embedding(warm_ids.view_of())?
+                let checksum = warm_emb[0]
+
+                let times: Vec<u64> = Vec.with_capacity(bench_iters)
+                let tok_count = warm_ids.len()
+                for _ in 0..bench_iters {
+                    let t0 = std.sys.Clock.now()
+                    let ids = tok.encode_with_max_len(texts[i], model.config.max_position_embeddings)
+                    let emb = model.encode_tokens_to_embedding(ids.view_of())?
+                    let dt = std.sys.Clock.now() - t0
+                    checksum = emb[0]
+                    times.push(dt)
+                }
+                items.push(BenchItem { tokens: tok_count, times_ns: times, checksum })
+            }
+            let report = BenchReport { load_ns, items }
+            let out = std.json.encode(report)
+            std.sys.Stdio.write_out("$out\n")?
+            return 0u8
+        }
+
+        if batch_json_path is .Some(bpath) {
+            let raw_json = std.sys.Fs.read_text(bpath)?
+            let texts = std.json.decode<Vec<str>>(raw_json)?
+            for i in 0..texts.len() {
+                let ids = tok.encode_with_max_len(texts[i], model.config.max_position_embeddings)
+                let emb = model.encode_tokens_to_embedding(ids.view_of())?
+                let res = BatchResult { token_ids: ids, embedding: emb }
+                let line = std.json.encode(res)
+                std.sys.Stdio.write_out("$line\n")?
+            }
+            return 0u8
+        }
+
+        if text_parts.is_empty() {
+            std.sys.Stdio.eprintln("error: missing input text")
+            return 1u8
+        }
+        let input_text = std.text.join(text_parts, " ")
+        let emb = model.encode_sentence(tok, input_text)?
+        let out = format_embedding_json(emb.view_of())
+        std.sys.Stdio.write_out(out)?
+        0u8
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("I/O error reading $path")
+            1u8
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("UTF-8 decode error at byte $at")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("JSON decode error in batch input")
+            1u8
+        }
+        ModelError { msg } => {
+            std.sys.Stdio.eprintln("model error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let max_d: f32 = 0.0
+    for i in 0..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > max_d {
+            max_d = d
+        }
+    }
+    max_d
+}
+
+test "tokenizer with MemFs handles lowercasing, punctuation, and WordPiece subwords" {
+    provide { std.sys.MemFs } {
+        let mini_vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n,\nworld\n!\n38\n##4\n"
+        std.sys.write_text("vocab.txt", mini_vocab)?
+        let tok = Tokenizer.load("vocab.txt")?
+        let ids = tok.encode("Hello, World! 384")
+        assert ids.len() == 8
+        assert ids[0] == CLS_TOKEN_ID
+        assert ids[1] == 4
+        assert ids[2] == 5
+        assert ids[3] == 6
+        assert ids[4] == 7
+        assert ids[5] == 8
+        assert ids[6] == 9
+        assert ids[7] == SEP_TOKEN_ID
+    }
+}
+
+test "word embedding table supports single-token overwrite and full matrix hot-swap" {
+    let raw_weights: Vec<f32> = Vec.filled(VOCAB_SIZE * HIDDEN_SIZE, 0.0f32)
+    let table = WordEmbeddingTable {
+        vocab_size: VOCAB_SIZE,
+        hidden_size: HIDDEN_SIZE,
+        weights: move raw_weights,
+    }
+
+    let custom_vec: [f32; 384] = [0.25f32; 384]
+    custom_vec[0] = 1.5f32
+    custom_vec[383] = -2.0f32
+    table.set_token_vector(7592, custom_vec)?
+
+    let read_back = table.get_token_vector(7592)?
+    assert std.f32.abs(read_back[0] - 1.5f32) < 0.000001f32
+    assert std.f32.abs(read_back[100] - 0.25f32) < 0.000001f32
+    assert std.f32.abs(read_back[383] - (-2.0f32)) < 0.000001f32
+
+    let swapped: Vec<f32> = Vec.filled(VOCAB_SIZE * HIDDEN_SIZE, 0.5f32)
+    table.swap_weights(move swapped)?
+    let after_swap = table.get_token_vector(7592)?
+    assert std.f32.abs(after_swap[0] - 0.5f32) < 0.000001f32
+}
+
+test "pooling modes support Mean, Cls, and Max with optional normalization" {
+    let hidden: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 0.0f32]
+    let mask: Vec<u32> = [1u32, 1u32, 0u32]
+
+    let cls_raw = pool_hidden_states(hidden.view_of(), mask.view_of(), 3, 2, .Cls, false)
+    assert std.f32.abs(cls_raw[0] - 1.0f32) < 0.000001f32
+    assert std.f32.abs(cls_raw[1] - 2.0f32) < 0.000001f32
+
+    let max_raw = pool_hidden_states(hidden.view_of(), mask.view_of(), 3, 2, .Max, false)
+    assert std.f32.abs(max_raw[0] - 3.0f32) < 0.000001f32
+    assert std.f32.abs(max_raw[1] - 4.0f32) < 0.000001f32
+
+    let mean_raw = pool_hidden_states(hidden.view_of(), mask.view_of(), 3, 2, .Mean, false)
+    assert std.f32.abs(mean_raw[0] - 2.0f32) < 0.000001f32
+    assert std.f32.abs(mean_raw[1] - 3.0f32) < 0.000001f32
+}
+
+test "cosine_similarity and semantic_search rank top-k matches accurately" {
+    let q: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c0: Vec<f32> = [0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c1: Vec<f32> = [0.8f32, 0.6f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c2: Vec<f32> = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let corpus: Vec<Vec<f32>> = [move c0, move c1, move c2]
+    let hits = semantic_search(q.view_of(), corpus.view_of(), 2)
+    assert hits.len() == 2
+    assert hits[0].index == 2
+    assert std.f32.abs(hits[0].score - 1.0f32) < 0.00001f32
+    assert hits[1].index == 1
+    assert std.f32.abs(hits[1].score - 0.8f32) < 0.00001f32
+}
+
+test "golden fixtures parity and multi-core encode_batch against PyTorch all-MiniLM-L6-v2" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let fixtures_text = std.sys.Fs.read_text("weights/golden_fixtures.json")?
+        let fixtures = std.json.decode<GoldenFixtures>(fixtures_text)?
+        assert fixtures.cases.len() == 3
+
+        let tok = Tokenizer.load_with_unicode("weights/vocab.txt", "weights/unicode_table.bin")?
+        let model = MiniLmModel.load("weights/word_embeddings.bin", "weights/encoder_weights.bin")?
+        assert model.config == ModelConfig.minilm_l6_v2()
+
+        let tol: f32 = 0.00001
+        let batch_texts: Vec<str> = []
+        for c in 0..fixtures.cases.len() {
+            let case = fixtures.cases[c]
+            batch_texts.push(case.text.clone())
+
+            let got_ids = tok.encode(case.text)
+            assert got_ids.len() == case.token_ids.len()
+            for i in 0..got_ids.len() {
+                assert got_ids[i] == case.token_ids[i]
+            }
+
+            let emb_out = model.embeddings.forward(got_ids.view_of())?
+            let emb_diff = max_abs_diff(emb_out.view_of(), case.embeddings_output.view_of())
+            assert emb_diff <= tol
+
+            let layer0_out = model.layers[0].forward(model.config, emb_out.view_of(), case.seq_len)
+            let l0_diff = max_abs_diff(layer0_out.view_of(), case.layer0_output.view_of())
+            assert l0_diff <= tol
+
+            let hidden = layer0_out
+            for l in 1..model.layers.len() {
+                hidden = model.layers[l].forward(model.config, hidden.view_of(), case.seq_len)
+            }
+            let sent_emb = mean_pool_all_and_normalize(hidden.view_of(), case.seq_len, model.config.hidden_size)
+            let final_diff = max_abs_diff(sent_emb.view_of(), case.sentence_embedding.view_of())
+            assert final_diff <= tol
+        }
+
+        // Verify parallel multi-core encode_batch matches all 3 golden embeddings
+        let batch_embs = model.encode_batch(tok, batch_texts.view_of())?
+        assert batch_embs.len() == 3
+        for c in 0..fixtures.cases.len() {
+            let b_diff = max_abs_diff(batch_embs[c].view_of(), fixtures.cases[c].sentence_embedding.view_of())
+            assert b_diff <= tol
+        }
+    }
+}
+
+test "per-channel int8 quantized encoder maintains > 0.998 cosine similarity with PyTorch" {
+    provide { std.sys.SystemFs } {
+        let fixtures_text = std.sys.Fs.read_text("weights/golden_fixtures.json")?
+        let fixtures = std.json.decode<GoldenFixtures>(fixtures_text)?
+        let tok = Tokenizer.load_with_unicode("weights/vocab.txt", "weights/unicode_table.bin")?
+        let q8_model = MiniLmModel.load("weights/word_embeddings.bin", "weights/encoder_weights_q8.bin")?
+        for c in 0..fixtures.cases.len() {
+            let emb = q8_model.encode_sentence(tok, fixtures.cases[c].text)?
+            let cos = cosine_similarity(emb.view_of(), fixtures.cases[c].sentence_embedding.view_of())
+            assert cos > 0.998f32
+        }
+    }
+}
+
+test "serve_stdio worker handles ping, encode, and search over Stdio.Capture" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let tok = Tokenizer.load_with_unicode("weights/vocab.txt", "weights/unicode_table.bin")?
+        let model = MiniLmModel.load("weights/word_embeddings.bin", "weights/encoder_weights.bin")?
+
+        let reqs = "{\"op\":\"ping\"}\n{\"op\":\"encode\",\"text\":\"Hello world\"}\n{\"op\":\"search\",\"query\":\"feline pet\",\"corpus\":[\"quantum mechanics\",\"a sleeping cat\",\"stock market\"],\"top_k\":1}\n"
+        std.sys.Stdio.Capture.feed_text(reqs)
+        serve_stdio(mut model, tok)?
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = std.text.split(out, "\n")
+        assert lines.len() >= 3
+
+        let r0 = std.json.decode<OkResp>(lines[0])?
+        assert r0.ok
+
+        let r1 = std.json.decode<EncodeResp>(lines[1])?
+        assert r1.ok
+        assert r1.embedding.len() == 384
+
+        let r2 = std.json.decode<SearchResp>(lines[2])?
+        assert r2.ok
+        assert r2.hits.len() == 1
+        assert r2.hits[0].index == 1
+    }
+}

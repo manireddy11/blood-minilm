@@ -1,0 +1,10 @@
+# Minimal runtime dependencies for blood_minilm Python client
+numpy>=1.24
+huggingface-hub>=0.20
+tqdm>=4.65
+
+# Weight export & verification (only needed once to export a Hugging Face model)
+torch>=2.1
+transformers>=4.40
+scipy>=1.10
+scikit-learn>=1.3

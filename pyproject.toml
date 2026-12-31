@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blood-minilm"
+version = "0.1.0"
+description = "Pure Blood SIMD CPU inference engine for all-MiniLM-L6-v2 and BERT-family Sentence Transformers with swappable token embeddings."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+keywords = ["sentence-transformers", "minilm", "embeddings", "blood", "simd", "nlp", "semantic-search"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "huggingface-hub>=0.20",
+]
+
+[project.urls]
+Homepage = "https://github.com/manireddy11/blood-minilm"
+Repository = "https://github.com/manireddy11/blood-minilm"
+Issues = "https://github.com/manireddy11/blood-minilm/issues"
+
+[project.optional-dependencies]
+progress = ["tqdm>=4.65"]
+export = ["torch>=2.1", "transformers>=4.40"]
+dev = ["pytest>=7.0", "scipy>=1.10", "scikit-learn>=1.3"]
+
+[tool.setuptools.packages.find]
+include = ["blood_minilm*"]
+
+[tool.setuptools.package-data]
+blood_minilm = ["bin/*"]

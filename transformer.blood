@@ -1,0 +1,764 @@
+namespace minilm_blood
+
+const HEADER_MAGIC: u32 = 0x364D4C4D
+const HEADER_MAGIC_Q8: u32 = 0x38514D4D
+const HEADER_V1_BYTES: u64 = 32
+const HEADER_V2_BYTES: u64 = 48
+const INV_SQRT_2: f32 = 0.7071067811865475
+const TOKEN_TILE: u64 = 16
+
+pub enum LinearWeights {
+    F32(Vec<f32>)
+    Q8 { weights: Vec<i8>, scales: Vec<f32> }
+}
+
+pub struct TransformerLayer {
+    pub q_w: LinearWeights
+    pub q_b: Vec<f32>
+    pub k_w: LinearWeights
+    pub k_b: Vec<f32>
+    pub v_w: LinearWeights
+    pub v_b: Vec<f32>
+    pub attn_out_w: LinearWeights
+    pub attn_out_b: Vec<f32>
+    pub attn_ln_w: Vec<f32>
+    pub attn_ln_b: Vec<f32>
+    pub ffn_up_w: LinearWeights
+    pub ffn_up_b: Vec<f32>
+    pub ffn_down_w: LinearWeights
+    pub ffn_down_b: Vec<f32>
+    pub ffn_ln_w: Vec<f32>
+    pub ffn_ln_b: Vec<f32>
+}
+
+pub struct MiniLmModel {
+    pub config: ModelConfig
+    pub embeddings: EmbeddingLayer
+    pub layers: Vec<TransformerLayer>
+}
+
+priv fn read_tensor_advance(
+    bytes: [u8],
+    mut offset: u64,
+    count: u64,
+) -> Vec<f32> fails { ModelError } {
+    let t = read_f32_vec(bytes, offset, count)?
+    offset += count * 4
+    t
+}
+
+priv fn read_i8_vec_advance(
+    bytes: [u8],
+    mut offset: u64,
+    count: u64,
+) -> Vec<i8> fails { ModelError } {
+    if offset + count > bytes.len() {
+        fail ModelError { msg: "binary q8 weight buffer too short" }
+    }
+    let out: Vec<i8> = Vec.with_capacity(count)
+    for i in 0..count {
+        let b = bytes[offset + i]
+        let signed = if b >= 128 { (b.to_i32() - 256).to_i8() } else { b.to_i8() }
+        out.push(signed)
+    }
+    offset += count
+    out
+}
+
+priv fn read_linear_weights_advance(
+    bytes: [u8],
+    mut offset: u64,
+    out_dim: u64,
+    in_dim: u64,
+    is_q8: bool,
+) -> LinearWeights fails { ModelError } {
+    if is_q8 {
+        let scales = read_tensor_advance(bytes, mut offset, out_dim)?
+        let weights = read_i8_vec_advance(bytes, mut offset, out_dim * in_dim)?
+        return .Q8 { weights, scales }
+    }
+    let w = read_tensor_advance(bytes, mut offset, out_dim * in_dim)?
+    .F32(w)
+}
+
+priv fn decode_pooling_mode(raw: u32) -> PoolingMode fails { ModelError } {
+    if raw == 0 {
+        return .Mean
+    }
+    if raw == 1 {
+        return .Cls
+    }
+    if raw == 2 {
+        return .Max
+    }
+    fail ModelError { msg: "unknown pooling mode in encoder_weights.bin header" }
+}
+
+pub fn MiniLmModel.from_bytes(
+    word_emb_bytes: [u8],
+    encoder_bytes: [u8],
+) -> MiniLmModel fails { ModelError } {
+    if encoder_bytes.len() < HEADER_V1_BYTES {
+        fail ModelError { msg: "encoder_weights.bin shorter than 32-byte header" }
+    }
+    let magic = std.bytes.load_u32_le(encoder_bytes, 0)
+    let version = std.bytes.load_u32_le(encoder_bytes, 4)
+    let is_q8 = magic == HEADER_MAGIC_Q8
+    if (magic != HEADER_MAGIC && !is_q8) || (version != 1 && version != 2) {
+        fail ModelError { msg: "invalid encoder_weights.bin header magic or version" }
+    }
+
+    let hidden = std.bytes.load_u32_le(encoder_bytes, 8).to_u64()
+    let num_layers = std.bytes.load_u32_le(encoder_bytes, 12).to_u64()
+    let num_heads = std.bytes.load_u32_le(encoder_bytes, 16).to_u64()
+    let inter_size = std.bytes.load_u32_le(encoder_bytes, 20).to_u64()
+    let max_pos = std.bytes.load_u32_le(encoder_bytes, 24).to_u64()
+    let type_vocab = std.bytes.load_u32_le(encoder_bytes, 28).to_u64()
+
+    let defaults = ModelConfig.minilm_l6_v2()
+    let vocab_size = defaults.vocab_size
+    let pooling = defaults.pooling
+    let normalize = defaults.normalize
+    let eps = defaults.layer_norm_eps
+    let offset: u64 = HEADER_V1_BYTES
+
+    if version == 2 {
+        if encoder_bytes.len() < HEADER_V2_BYTES {
+            fail ModelError { msg: "encoder_weights.bin v2 shorter than 48-byte header" }
+        }
+        vocab_size = std.bytes.load_u32_le(encoder_bytes, 32).to_u64()
+        pooling = decode_pooling_mode(std.bytes.load_u32_le(encoder_bytes, 36))?
+        normalize = std.bytes.load_u32_le(encoder_bytes, 40) != 0
+        eps = std.f32.from_bits(std.bytes.load_u32_le(encoder_bytes, 44))
+        offset = HEADER_V2_BYTES
+    }
+
+    if hidden == 0 || num_heads == 0 || (hidden % num_heads) != 0 {
+        fail ModelError { msg: "invalid hidden_size or num_heads in encoder_weights.bin" }
+    }
+
+    let cfg = ModelConfig {
+        vocab_size,
+        hidden_size: hidden,
+        num_layers,
+        num_heads,
+        intermediate_size: inter_size,
+        max_position_embeddings: max_pos,
+        type_vocab_size: type_vocab,
+        pooling,
+        normalize,
+        layer_norm_eps: eps,
+    }
+
+    let word_table = WordEmbeddingTable.from_bytes_with_dims(word_emb_bytes, vocab_size, hidden)?
+
+    let position_embeddings = read_tensor_advance(encoder_bytes, mut offset, max_pos * hidden)?
+    let token_type_embeddings = read_tensor_advance(encoder_bytes, mut offset, type_vocab * hidden)?
+    let emb_ln_w = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+    let emb_ln_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+
+    let embeddings = EmbeddingLayer {
+        word_table,
+        position_embeddings,
+        token_type_embeddings,
+        ln_weight: emb_ln_w,
+        ln_bias: emb_ln_b,
+        max_position_embeddings: max_pos,
+        layer_norm_eps: eps,
+    }
+
+    let layers: Vec<TransformerLayer> = Vec.with_capacity(num_layers)
+    for _ in 0..num_layers {
+        let q_w = read_linear_weights_advance(encoder_bytes, mut offset, hidden, hidden, is_q8)?
+        let q_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let k_w = read_linear_weights_advance(encoder_bytes, mut offset, hidden, hidden, is_q8)?
+        let k_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let v_w = read_linear_weights_advance(encoder_bytes, mut offset, hidden, hidden, is_q8)?
+        let v_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let attn_out_w = read_linear_weights_advance(encoder_bytes, mut offset, hidden, hidden, is_q8)?
+        let attn_out_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let attn_ln_w = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let attn_ln_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let ffn_up_w = read_linear_weights_advance(encoder_bytes, mut offset, inter_size, hidden, is_q8)?
+        let ffn_up_b = read_tensor_advance(encoder_bytes, mut offset, inter_size)?
+        let ffn_down_w = read_linear_weights_advance(encoder_bytes, mut offset, hidden, inter_size, is_q8)?
+        let ffn_down_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let ffn_ln_w = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+        let ffn_ln_b = read_tensor_advance(encoder_bytes, mut offset, hidden)?
+
+        layers.push(TransformerLayer {
+            q_w,
+            q_b,
+            k_w,
+            k_b,
+            v_w,
+            v_b,
+            attn_out_w,
+            attn_out_b,
+            attn_ln_w,
+            attn_ln_b,
+            ffn_up_w,
+            ffn_up_b,
+            ffn_down_w,
+            ffn_down_b,
+            ffn_ln_w,
+            ffn_ln_b,
+        })
+    }
+
+    if offset != encoder_bytes.len() {
+        fail ModelError { msg: "encoder_weights.bin has trailing unexpected bytes" }
+    }
+
+    MiniLmModel { config: cfg, embeddings, layers }
+}
+
+pub fn MiniLmModel.load(
+    word_emb_path: str,
+    encoder_weights_path: str,
+) -> MiniLmModel needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    let word_bytes = std.sys.Fs.read(word_emb_path)?
+    let enc_bytes = std.sys.Fs.read(encoder_weights_path)?
+    MiniLmModel.from_bytes(word_bytes.view_of(), enc_bytes.view_of())?
+}
+
+priv fn load_i8x8_as_f32x8(ws: [i8], at: u64) -> simd<f32, 8> {
+    std.simd.i32x8.from_array([
+        ws[at].to_i32(),
+        ws[at + 1].to_i32(),
+        ws[at + 2].to_i32(),
+        ws[at + 3].to_i32(),
+        ws[at + 4].to_i32(),
+        ws[at + 5].to_i32(),
+        ws[at + 6].to_i32(),
+        ws[at + 7].to_i32(),
+    ]).to_f32()
+}
+
+priv fn linear_forward_q8(
+    x: [f32],
+    seq_len: u64,
+    in_dim: u64,
+    out_dim: u64,
+    weight: [i8],
+    scales: [f32],
+    bias: [f32],
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(seq_len * out_dim, 0.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let k_vec_end = (in_dim / 8) * 8
+
+    loop (t_blk: u64 = 0) {
+        if t_blk >= seq_len {
+            break
+        }
+        let t_end = if t_blk + TOKEN_TILE < seq_len { t_blk + TOKEN_TILE } else { seq_len }
+
+        let o_end = (out_dim / 3) * 3
+        loop (o: u64 = 0) {
+            if o >= o_end {
+                break
+            }
+            let w0_base = o * in_dim
+            let w1_base = (o + 1) * in_dim
+            let w2_base = (o + 2) * in_dim
+            let b0 = bias[o]
+            let b1 = bias[o + 1]
+            let b2 = bias[o + 2]
+            let sc0 = scales[o]
+            let sc1 = scales[o + 1]
+            let sc2 = scales[o + 2]
+
+            loop (t: u64 = t_blk) {
+                if t + 4 <= t_end {
+                    let x0_base = t * in_dim
+                    let x1_base = (t + 1) * in_dim
+                    let x2_base = (t + 2) * in_dim
+                    let x3_base = (t + 3) * in_dim
+
+                    let c00 = zero
+                    let c01 = zero
+                    let c02 = zero
+                    let c10 = zero
+                    let c11 = zero
+                    let c12 = zero
+                    let c20 = zero
+                    let c21 = zero
+                    let c22 = zero
+                    let c30 = zero
+                    let c31 = zero
+                    let c32 = zero
+
+                    loop (k: u64 = 0) {
+                        if k >= k_vec_end {
+                            break
+                        }
+                        let w0 = load_i8x8_as_f32x8(weight, w0_base + k)
+                        let w1 = load_i8x8_as_f32x8(weight, w1_base + k)
+                        let w2 = load_i8x8_as_f32x8(weight, w2_base + k)
+
+                        let xv0 = std.simd.f32x8.load_slice(x, x0_base + k)
+                        c00 = std.simd.f32x8.fma(xv0, w0, c00)
+                        c01 = std.simd.f32x8.fma(xv0, w1, c01)
+                        c02 = std.simd.f32x8.fma(xv0, w2, c02)
+
+                        let xv1 = std.simd.f32x8.load_slice(x, x1_base + k)
+                        c10 = std.simd.f32x8.fma(xv1, w0, c10)
+                        c11 = std.simd.f32x8.fma(xv1, w1, c11)
+                        c12 = std.simd.f32x8.fma(xv1, w2, c12)
+
+                        let xv2 = std.simd.f32x8.load_slice(x, x2_base + k)
+                        c20 = std.simd.f32x8.fma(xv2, w0, c20)
+                        c21 = std.simd.f32x8.fma(xv2, w1, c21)
+                        c22 = std.simd.f32x8.fma(xv2, w2, c22)
+
+                        let xv3 = std.simd.f32x8.load_slice(x, x3_base + k)
+                        c30 = std.simd.f32x8.fma(xv3, w0, c30)
+                        c31 = std.simd.f32x8.fma(xv3, w1, c31)
+                        c32 = std.simd.f32x8.fma(xv3, w2, c32)
+
+                        continue(k + 8)
+                    }
+
+                    let o0_base = t * out_dim + o
+                    let o1_base = (t + 1) * out_dim + o
+                    let o2_base = (t + 2) * out_dim + o
+                    let o3_base = (t + 3) * out_dim + o
+
+                    out[o0_base] = b0 + sc0 * std.simd.f32x8.reduce_add(c00)
+                    out[o0_base + 1] = b1 + sc1 * std.simd.f32x8.reduce_add(c01)
+                    out[o0_base + 2] = b2 + sc2 * std.simd.f32x8.reduce_add(c02)
+
+                    out[o1_base] = b0 + sc0 * std.simd.f32x8.reduce_add(c10)
+                    out[o1_base + 1] = b1 + sc1 * std.simd.f32x8.reduce_add(c11)
+                    out[o1_base + 2] = b2 + sc2 * std.simd.f32x8.reduce_add(c12)
+
+                    out[o2_base] = b0 + sc0 * std.simd.f32x8.reduce_add(c20)
+                    out[o2_base + 1] = b1 + sc1 * std.simd.f32x8.reduce_add(c21)
+                    out[o2_base + 2] = b2 + sc2 * std.simd.f32x8.reduce_add(c22)
+
+                    out[o3_base] = b0 + sc0 * std.simd.f32x8.reduce_add(c30)
+                    out[o3_base + 1] = b1 + sc1 * std.simd.f32x8.reduce_add(c31)
+                    out[o3_base + 2] = b2 + sc2 * std.simd.f32x8.reduce_add(c32)
+
+                    continue(t + 4)
+                }
+                if t >= t_end {
+                    break
+                }
+                let xt_base = t * in_dim
+                let c0 = zero
+                let c1 = zero
+                let c2 = zero
+                loop (k: u64 = 0) {
+                    if k >= k_vec_end {
+                        break
+                    }
+                    let xv = std.simd.f32x8.load_slice(x, xt_base + k)
+                    c0 = std.simd.f32x8.fma(xv, load_i8x8_as_f32x8(weight, w0_base + k), c0)
+                    c1 = std.simd.f32x8.fma(xv, load_i8x8_as_f32x8(weight, w1_base + k), c1)
+                    c2 = std.simd.f32x8.fma(xv, load_i8x8_as_f32x8(weight, w2_base + k), c2)
+                    continue(k + 8)
+                }
+                let ot_base = t * out_dim + o
+                out[ot_base] = b0 + sc0 * std.simd.f32x8.reduce_add(c0)
+                out[ot_base + 1] = b1 + sc1 * std.simd.f32x8.reduce_add(c1)
+                out[ot_base + 2] = b2 + sc2 * std.simd.f32x8.reduce_add(c2)
+                continue(t + 1)
+            }
+            continue(o + 3)
+        }
+
+        for o in o_end..out_dim {
+            let w_base = o * in_dim
+            let bo = bias[o]
+            let sco = scales[o]
+            for t in t_blk..t_end {
+                let xt_base = t * in_dim
+                let acc = zero
+                loop (k: u64 = 0) {
+                    if k >= k_vec_end {
+                        break
+                    }
+                    acc = std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, xt_base + k),
+                        load_i8x8_as_f32x8(weight, w_base + k),
+                        acc,
+                    )
+                    continue(k + 8)
+                }
+                out[t * out_dim + o] = bo + sco * std.simd.f32x8.reduce_add(acc)
+            }
+        }
+        continue(t_blk + TOKEN_TILE)
+    }
+    out
+}
+
+/// Cache-tiled 4x3 register-blocked SIMD (`std.simd.f32x8`) GEMM with bias for arbitrary dims.
+priv fn linear_forward_f32(
+    x: [f32],
+    seq_len: u64,
+    in_dim: u64,
+    out_dim: u64,
+    weight: [f32],
+    bias: [f32],
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(seq_len * out_dim, 0.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let k_vec_end = (in_dim / 8) * 8
+
+    loop (t_blk: u64 = 0) {
+        if t_blk >= seq_len {
+            break
+        }
+        let t_end = if t_blk + TOKEN_TILE < seq_len { t_blk + TOKEN_TILE } else { seq_len }
+
+        let o_end = (out_dim / 3) * 3
+        loop (o: u64 = 0) {
+            if o >= o_end {
+                break
+            }
+            let w0_base = o * in_dim
+            let w1_base = (o + 1) * in_dim
+            let w2_base = (o + 2) * in_dim
+            let b0 = bias[o]
+            let b1 = bias[o + 1]
+            let b2 = bias[o + 2]
+
+            loop (t: u64 = t_blk) {
+                if t + 4 <= t_end {
+                    let x0_base = t * in_dim
+                    let x1_base = (t + 1) * in_dim
+                    let x2_base = (t + 2) * in_dim
+                    let x3_base = (t + 3) * in_dim
+
+                    let c00 = zero
+                    let c01 = zero
+                    let c02 = zero
+                    let c10 = zero
+                    let c11 = zero
+                    let c12 = zero
+                    let c20 = zero
+                    let c21 = zero
+                    let c22 = zero
+                    let c30 = zero
+                    let c31 = zero
+                    let c32 = zero
+
+                    loop (k: u64 = 0) {
+                        if k >= k_vec_end {
+                            break
+                        }
+                        let w0 = std.simd.f32x8.load_slice(weight, w0_base + k)
+                        let w1 = std.simd.f32x8.load_slice(weight, w1_base + k)
+                        let w2 = std.simd.f32x8.load_slice(weight, w2_base + k)
+
+                        let xv0 = std.simd.f32x8.load_slice(x, x0_base + k)
+                        c00 = std.simd.f32x8.fma(xv0, w0, c00)
+                        c01 = std.simd.f32x8.fma(xv0, w1, c01)
+                        c02 = std.simd.f32x8.fma(xv0, w2, c02)
+
+                        let xv1 = std.simd.f32x8.load_slice(x, x1_base + k)
+                        c10 = std.simd.f32x8.fma(xv1, w0, c10)
+                        c11 = std.simd.f32x8.fma(xv1, w1, c11)
+                        c12 = std.simd.f32x8.fma(xv1, w2, c12)
+
+                        let xv2 = std.simd.f32x8.load_slice(x, x2_base + k)
+                        c20 = std.simd.f32x8.fma(xv2, w0, c20)
+                        c21 = std.simd.f32x8.fma(xv2, w1, c21)
+                        c22 = std.simd.f32x8.fma(xv2, w2, c22)
+
+                        let xv3 = std.simd.f32x8.load_slice(x, x3_base + k)
+                        c30 = std.simd.f32x8.fma(xv3, w0, c30)
+                        c31 = std.simd.f32x8.fma(xv3, w1, c31)
+                        c32 = std.simd.f32x8.fma(xv3, w2, c32)
+
+                        continue(k + 8)
+                    }
+
+                    let o0_base = t * out_dim + o
+                    let o1_base = (t + 1) * out_dim + o
+                    let o2_base = (t + 2) * out_dim + o
+                    let o3_base = (t + 3) * out_dim + o
+
+                    out[o0_base] = b0 + std.simd.f32x8.reduce_add(c00)
+                    out[o0_base + 1] = b1 + std.simd.f32x8.reduce_add(c01)
+                    out[o0_base + 2] = b2 + std.simd.f32x8.reduce_add(c02)
+
+                    out[o1_base] = b0 + std.simd.f32x8.reduce_add(c10)
+                    out[o1_base + 1] = b1 + std.simd.f32x8.reduce_add(c11)
+                    out[o1_base + 2] = b2 + std.simd.f32x8.reduce_add(c12)
+
+                    out[o2_base] = b0 + std.simd.f32x8.reduce_add(c20)
+                    out[o2_base + 1] = b1 + std.simd.f32x8.reduce_add(c21)
+                    out[o2_base + 2] = b2 + std.simd.f32x8.reduce_add(c22)
+
+                    out[o3_base] = b0 + std.simd.f32x8.reduce_add(c30)
+                    out[o3_base + 1] = b1 + std.simd.f32x8.reduce_add(c31)
+                    out[o3_base + 2] = b2 + std.simd.f32x8.reduce_add(c32)
+
+                    if k_vec_end < in_dim {
+                        for k in k_vec_end..in_dim {
+                            let wk0 = weight[w0_base + k]
+                            let wk1 = weight[w1_base + k]
+                            let wk2 = weight[w2_base + k]
+                            out[o0_base] = out[o0_base] + x[x0_base + k] * wk0
+                            out[o0_base + 1] = out[o0_base + 1] + x[x0_base + k] * wk1
+                            out[o0_base + 2] = out[o0_base + 2] + x[x0_base + k] * wk2
+                            out[o1_base] = out[o1_base] + x[x1_base + k] * wk0
+                            out[o1_base + 1] = out[o1_base + 1] + x[x1_base + k] * wk1
+                            out[o1_base + 2] = out[o1_base + 2] + x[x1_base + k] * wk2
+                            out[o2_base] = out[o2_base] + x[x2_base + k] * wk0
+                            out[o2_base + 1] = out[o2_base + 1] + x[x2_base + k] * wk1
+                            out[o2_base + 2] = out[o2_base + 2] + x[x2_base + k] * wk2
+                            out[o3_base] = out[o3_base] + x[x3_base + k] * wk0
+                            out[o3_base + 1] = out[o3_base + 1] + x[x3_base + k] * wk1
+                            out[o3_base + 2] = out[o3_base + 2] + x[x3_base + k] * wk2
+                        }
+                    }
+
+                    continue(t + 4)
+                }
+                if t >= t_end {
+                    break
+                }
+                let xt_base = t * in_dim
+                let c0 = zero
+                let c1 = zero
+                let c2 = zero
+                loop (k: u64 = 0) {
+                    if k >= k_vec_end {
+                        break
+                    }
+                    let xv = std.simd.f32x8.load_slice(x, xt_base + k)
+                    let w0 = std.simd.f32x8.load_slice(weight, w0_base + k)
+                    let w1 = std.simd.f32x8.load_slice(weight, w1_base + k)
+                    let w2 = std.simd.f32x8.load_slice(weight, w2_base + k)
+                    c0 = std.simd.f32x8.fma(xv, w0, c0)
+                    c1 = std.simd.f32x8.fma(xv, w1, c1)
+                    c2 = std.simd.f32x8.fma(xv, w2, c2)
+                    continue(k + 8)
+                }
+                let ot_base = t * out_dim + o
+                let s0 = b0 + std.simd.f32x8.reduce_add(c0)
+                let s1 = b1 + std.simd.f32x8.reduce_add(c1)
+                let s2 = b2 + std.simd.f32x8.reduce_add(c2)
+                for k in k_vec_end..in_dim {
+                    let xv = x[xt_base + k]
+                    s0 += xv * weight[w0_base + k]
+                    s1 += xv * weight[w1_base + k]
+                    s2 += xv * weight[w2_base + k]
+                }
+                out[ot_base] = s0
+                out[ot_base + 1] = s1
+                out[ot_base + 2] = s2
+                continue(t + 1)
+            }
+            continue(o + 3)
+        }
+
+        for o in o_end..out_dim {
+            let w_base = o * in_dim
+            let bo = bias[o]
+            for t in t_blk..t_end {
+                let xt_base = t * in_dim
+                let acc = zero
+                loop (k: u64 = 0) {
+                    if k >= k_vec_end {
+                        break
+                    }
+                    acc = std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(x, xt_base + k),
+                        std.simd.f32x8.load_slice(weight, w_base + k),
+                        acc,
+                    )
+                    continue(k + 8)
+                }
+                let s = bo + std.simd.f32x8.reduce_add(acc)
+                for k in k_vec_end..in_dim {
+                    s += x[xt_base + k] * weight[w_base + k]
+                }
+                out[t * out_dim + o] = s
+            }
+        }
+
+        continue(t_blk + TOKEN_TILE)
+    }
+    out
+}
+
+priv fn linear_forward(
+    x: [f32],
+    seq_len: u64,
+    in_dim: u64,
+    out_dim: u64,
+    weight: LinearWeights,
+    bias: [f32],
+) -> Vec<f32> {
+    match weight {
+        .F32(w) => linear_forward_f32(x, seq_len, in_dim, out_dim, w.view_of(), bias)
+        .Q8 { weights, scales } => linear_forward_q8(x, seq_len, in_dim, out_dim, weights.view_of(), scales.view_of(), bias)
+    }
+}
+
+priv fn gelu_exact(x: f32) -> f32 {
+    0.5f32 * x * (1.0f32 + std.f32.erf(x * INV_SQRT_2))
+}
+
+pub fn TransformerLayer.forward(
+    layer: TransformerLayer,
+    cfg: ModelConfig,
+    hidden_in: [f32],
+    seq_len: u64,
+) -> Vec<f32> {
+    let hidden = cfg.hidden_size
+    let inter_size = cfg.intermediate_size
+    let num_heads = cfg.num_heads
+    let head_dim = cfg.head_dim()
+    let eps = cfg.layer_norm_eps
+
+    let q = linear_forward(hidden_in, seq_len, hidden, hidden, layer.q_w, layer.q_b.view_of())
+    let k = linear_forward(hidden_in, seq_len, hidden, hidden, layer.k_w, layer.k_b.view_of())
+    let v = linear_forward(hidden_in, seq_len, hidden, hidden, layer.v_w, layer.v_b.view_of())
+
+    let context: Vec<f32> = Vec.filled(seq_len * hidden, 0.0f32)
+    let scores: Vec<f32> = Vec.filled(seq_len, 0.0f32)
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let hd_vec = (head_dim / 8) * 8
+
+    let q_view = q.view_of()
+    let k_view = k.view_of()
+    let v_view = v.view_of()
+
+    for h in 0..num_heads {
+        let head_off = h * head_dim
+        for i in 0..seq_len {
+            let q_base = i * hidden + head_off
+            let max_s: f32 = std.f32.NEG_INFINITY
+            for j in 0..seq_len {
+                let k_base = j * hidden + head_off
+                let acc = zero
+                loop (d: u64 = 0) {
+                    if d >= hd_vec {
+                        break
+                    }
+                    acc = std.simd.f32x8.fma(
+                        std.simd.f32x8.load_slice(q_view, q_base + d),
+                        std.simd.f32x8.load_slice(k_view, k_base + d),
+                        acc,
+                    )
+                    continue(d + 8)
+                }
+                let dot = std.simd.f32x8.reduce_add(acc)
+                for d in hd_vec..head_dim {
+                    dot += q_view[q_base + d] * k_view[k_base + d]
+                }
+                let s = dot * scale
+                scores[j] = s
+                if s > max_s {
+                    max_s = s
+                }
+            }
+
+            let sum_exp: f32 = 0.0
+            for j in 0..seq_len {
+                let e = std.f32.exp(scores[j] - max_s)
+                scores[j] = e
+                sum_exp += e
+            }
+            let inv_sum = 1.0f32 / sum_exp
+            for j in 0..seq_len {
+                scores[j] = scores[j] * inv_sum
+            }
+
+            let c_base = i * hidden + head_off
+            loop (d: u64 = 0) {
+                if d >= hd_vec {
+                    break
+                }
+                let cv = zero
+                for j in 0..seq_len {
+                    let p = std.simd.f32x8.splat(scores[j])
+                    cv = std.simd.f32x8.fma(p, std.simd.f32x8.load_slice(v_view, j * hidden + head_off + d), cv)
+                }
+                let ctx_slice = context.items.slice_mut(c_base + d, c_base + d + 8)
+                std.simd.f32x8.store_slice(cv, mut ctx_slice, 0)
+                continue(d + 8)
+            }
+            for d in hd_vec..head_dim {
+                let acc: f32 = 0.0
+                for j in 0..seq_len {
+                    acc += scores[j] * v_view[j * hidden + head_off + d]
+                }
+                context[c_base + d] = acc
+            }
+        }
+    }
+
+    let attn_out = linear_forward(
+        context.view_of(),
+        seq_len,
+        hidden,
+        hidden,
+        layer.attn_out_w,
+        layer.attn_out_b.view_of(),
+    )
+    for idx in 0..attn_out.len() {
+        attn_out[idx] = attn_out[idx] + hidden_in[idx]
+    }
+    layer_norm_in_place(
+        mut attn_out,
+        seq_len,
+        hidden,
+        layer.attn_ln_w.view_of(),
+        layer.attn_ln_b.view_of(),
+        eps,
+    )
+
+    let inter = linear_forward(
+        attn_out.view_of(),
+        seq_len,
+        hidden,
+        inter_size,
+        layer.ffn_up_w,
+        layer.ffn_up_b.view_of(),
+    )
+    for idx in 0..inter.len() {
+        inter[idx] = gelu_exact(inter[idx])
+    }
+
+    let ffn_out = linear_forward(
+        inter.view_of(),
+        seq_len,
+        inter_size,
+        hidden,
+        layer.ffn_down_w,
+        layer.ffn_down_b.view_of(),
+    )
+    for idx in 0..ffn_out.len() {
+        ffn_out[idx] = ffn_out[idx] + attn_out[idx]
+    }
+    layer_norm_in_place(
+        mut ffn_out,
+        seq_len,
+        hidden,
+        layer.ffn_ln_w.view_of(),
+        layer.ffn_ln_b.view_of(),
+        eps,
+    )
+    ffn_out
+}
+
+pub fn MiniLmModel.forward_hidden(
+    model: MiniLmModel,
+    token_ids: [u32],
+) -> Vec<f32> fails { ModelError } {
+    let seq_len = token_ids.len()
+    let hidden = model.embeddings.forward(token_ids)?
+    for i in 0..model.layers.len() {
+        hidden = model.layers[i].forward(model.config, hidden.view_of(), seq_len)
+    }
+    hidden
+}

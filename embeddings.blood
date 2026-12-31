@@ -1,0 +1,273 @@
+namespace minilm_blood
+
+pub const VOCAB_SIZE: u64 = 30522
+pub const HIDDEN_SIZE: u64 = 384
+pub const MAX_POSITION_EMBEDDINGS: u64 = 512
+pub const TYPE_VOCAB_SIZE: u64 = 2
+pub const LAYER_NORM_EPS: f32 = 0.000000000001
+
+@derive(Copy, Eq)
+pub enum PoolingMode {
+    Mean
+    Cls
+    Max
+}
+
+@derive(Copy, Eq)
+pub struct ModelConfig {
+    pub vocab_size: u64
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub intermediate_size: u64
+    pub max_position_embeddings: u64
+    pub type_vocab_size: u64
+    pub pooling: PoolingMode
+    pub normalize: bool
+    pub layer_norm_eps: f32
+}
+
+pub fn ModelConfig.minilm_l6_v2() -> ModelConfig {
+    ModelConfig {
+        vocab_size: VOCAB_SIZE,
+        hidden_size: HIDDEN_SIZE,
+        num_layers: 6,
+        num_heads: 12,
+        intermediate_size: 1536,
+        max_position_embeddings: MAX_POSITION_EMBEDDINGS,
+        type_vocab_size: TYPE_VOCAB_SIZE,
+        pooling: .Mean,
+        normalize: true,
+        layer_norm_eps: LAYER_NORM_EPS,
+    }
+}
+
+pub fn ModelConfig.head_dim(cfg: ModelConfig) -> u64 {
+    cfg.hidden_size / cfg.num_heads
+}
+
+@derive(Eq, Show)
+pub struct ModelError {
+    pub msg: str
+}
+
+pub fn read_f32_vec(bytes: [u8], byte_offset: u64, count: u64) -> Vec<f32> fails { ModelError } {
+    let needed = count * 4
+    if byte_offset + needed > bytes.len() {
+        fail ModelError { msg: "binary weight buffer too short" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let bits = std.bytes.load_u32_le(bytes, byte_offset + i * 4)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+pub fn layer_norm_in_place(
+    mut x: Vec<f32>,
+    seq_len: u64,
+    hidden: u64,
+    weight: [f32],
+    bias: [f32],
+    eps: f32,
+) {
+    let hidden_f = hidden.to_f64()
+    let eps_f = eps.to_f64()
+    for t in 0..seq_len {
+        let base = t * hidden
+        let sum: f64 = 0.0
+        for d in 0..hidden {
+            sum += x[base + d].to_f64()
+        }
+        let mean = sum / hidden_f
+
+        let var_sum: f64 = 0.0
+        for d in 0..hidden {
+            let diff = x[base + d].to_f64() - mean
+            var_sum += diff * diff
+        }
+        let inv_std = 1.0 / std.f64.sqrt(var_sum / hidden_f + eps_f)
+
+        for d in 0..hidden {
+            let norm = (x[base + d].to_f64() - mean) * inv_std
+            x[base + d] = (norm * weight[d].to_f64() + bias[d].to_f64()).to_f32()
+        }
+    }
+}
+
+pub struct WordEmbeddingTable {
+    pub vocab_size: u64
+    pub hidden_size: u64
+    pub weights: Vec<f32>
+}
+
+pub fn WordEmbeddingTable.from_bytes_with_dims(
+    bytes: [u8],
+    vocab_size: u64,
+    hidden_size: u64,
+) -> WordEmbeddingTable fails { ModelError } {
+    let expected_floats = vocab_size * hidden_size
+    let expected_bytes = expected_floats * 4
+    if bytes.len() != expected_bytes {
+        fail ModelError { msg: "word_embeddings.bin has unexpected byte length" }
+    }
+    let weights = read_f32_vec(bytes, 0, expected_floats)?
+    WordEmbeddingTable {
+        vocab_size,
+        hidden_size,
+        weights,
+    }
+}
+
+pub fn WordEmbeddingTable.load_with_dims(
+    path: str,
+    vocab_size: u64,
+    hidden_size: u64,
+) -> WordEmbeddingTable needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    let raw = std.sys.Fs.read(path)?
+    WordEmbeddingTable.from_bytes_with_dims(raw.view_of(), vocab_size, hidden_size)?
+}
+
+pub fn WordEmbeddingTable.set_token_slice(
+    mut table: WordEmbeddingTable,
+    token_id: u32,
+    vec: [f32],
+) fails { ModelError } {
+    let idx = token_id.to_u64()
+    if idx >= table.vocab_size {
+        fail ModelError { msg: "token_id out of vocab range" }
+    }
+    if vec.len() != table.hidden_size {
+        fail ModelError { msg: "token vector length does not match hidden_size" }
+    }
+    let base = idx * table.hidden_size
+    for d in 0..table.hidden_size {
+        table.weights[base + d] = vec[d]
+    }
+}
+
+pub fn WordEmbeddingTable.get_token_vec(
+    table: WordEmbeddingTable,
+    token_id: u32,
+) -> Vec<f32> fails { ModelError } {
+    let idx = token_id.to_u64()
+    if idx >= table.vocab_size {
+        fail ModelError { msg: "token_id out of vocab range" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(table.hidden_size)
+    let base = idx * table.hidden_size
+    for d in 0..table.hidden_size {
+        out.push(table.weights[base + d])
+    }
+    out
+}
+
+pub fn WordEmbeddingTable.set_token_vector(
+    mut table: WordEmbeddingTable,
+    token_id: u32,
+    vec: [f32; 384],
+) fails { ModelError } {
+    let idx = token_id.to_u64()
+    if idx >= table.vocab_size {
+        fail ModelError { msg: "token_id out of vocab range" }
+    }
+    if table.hidden_size != 384 {
+        fail ModelError { msg: "set_token_vector requires hidden_size == 384" }
+    }
+    let base = idx * table.hidden_size
+    for d in 0..384u64 {
+        table.weights[base + d] = vec[d]
+    }
+}
+
+pub fn WordEmbeddingTable.get_token_vector(
+    table: WordEmbeddingTable,
+    token_id: u32,
+) -> [f32; 384] fails { ModelError } {
+    let idx = token_id.to_u64()
+    if idx >= table.vocab_size {
+        fail ModelError { msg: "token_id out of vocab range" }
+    }
+    if table.hidden_size != 384 {
+        fail ModelError { msg: "get_token_vector requires hidden_size == 384" }
+    }
+    let out: [f32; 384] = [0.0; 384]
+    let base = idx * table.hidden_size
+    for d in 0..384u64 {
+        out[d] = table.weights[base + d]
+    }
+    out
+}
+
+pub fn WordEmbeddingTable.swap_weights(
+    mut table: WordEmbeddingTable,
+    move new_weights: Vec<f32>,
+) fails { ModelError } {
+    let expected = table.vocab_size * table.hidden_size
+    if new_weights.len() != expected {
+        fail ModelError { msg: "replacement word embedding matrix has wrong element count" }
+    }
+    table.weights = move new_weights
+}
+
+pub struct EmbeddingLayer {
+    pub word_table: WordEmbeddingTable
+    pub position_embeddings: Vec<f32>
+    pub token_type_embeddings: Vec<f32>
+    pub ln_weight: Vec<f32>
+    pub ln_bias: Vec<f32>
+    pub max_position_embeddings: u64
+    pub layer_norm_eps: f32
+}
+
+pub fn EmbeddingLayer.overwrite_token(
+    mut emb: EmbeddingLayer,
+    token_id: u32,
+    vec: [f32; 384],
+) fails { ModelError } {
+    emb.word_table.set_token_vector(token_id, vec)?
+}
+
+pub fn EmbeddingLayer.overwrite_token_slice(
+    mut emb: EmbeddingLayer,
+    token_id: u32,
+    vec: [f32],
+) fails { ModelError } {
+    emb.word_table.set_token_slice(token_id, vec)?
+}
+
+pub fn EmbeddingLayer.forward(
+    emb: EmbeddingLayer,
+    token_ids: [u32],
+) -> Vec<f32> fails { ModelError } {
+    let seq_len = token_ids.len()
+    let hidden = emb.word_table.hidden_size
+    if seq_len > emb.max_position_embeddings {
+        fail ModelError { msg: "sequence length exceeds max_position_embeddings" }
+    }
+    let out: Vec<f32> = Vec.filled(seq_len * hidden, 0.0f32)
+    for pos in 0..seq_len {
+        let tid = token_ids[pos].to_u64()
+        if tid >= emb.word_table.vocab_size {
+            fail ModelError { msg: "token_id out of vocab range during forward" }
+        }
+        let w_base = tid * hidden
+        let p_base = pos * hidden
+        let out_base = pos * hidden
+        for d in 0..hidden {
+            out[out_base + d] = emb.word_table.weights[w_base + d]
+                + emb.position_embeddings[p_base + d]
+                + emb.token_type_embeddings[d]
+        }
+    }
+    layer_norm_in_place(
+        mut out,
+        seq_len,
+        hidden,
+        emb.ln_weight.view_of(),
+        emb.ln_bias.view_of(),
+        emb.layer_norm_eps,
+    )
+    out
+}
